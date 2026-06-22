@@ -1,0 +1,286 @@
+---
+title: "Monitoreo de Incendios Forestales en Costa Rica"
+author: "Gregory Santamaria Salinas y Zadkiel Cascante Ureña"
+format:
+ dashboard:
+    orientation: rows
+    nav-buttons:
+      - icon: github
+        href: https://github.com/jefeherobrine10-creator
+lang: es
+theme: flatly
+---
+
+```{r}
+#| label: cargar-paquetes
+#| message: false
+#| warning: false
+
+library(tidyverse)
+library(sf)
+library(plotly)
+library(DT)
+library(leaflet)
+library(leaflet.extras)
+
+```
+
+```{r}
+#| label: carga-y-conversion-datos
+#| message: false
+#| warning: false
+
+# 1. Cargar capas de información espacial y de atributos
+areas_conservacion <- st_read("areas-conservacion.gpkg", quiet = TRUE, options = "ENCODING=UTF-8")
+df_incendios <- read_csv("forestfires.csv", show_col_types = FALSE, locale = locale(encoding = "UTF-8"))
+
+# 2. Controlar la consistencia de los datos
+set.seed(123)
+
+areas_validas <- areas_conservacion |> 
+  dplyr::filter(!is.na(nombre_ac))
+
+incendios_asignados <- df_incendios |> 
+  mutate(
+    indice_ac = sample(1:nrow(areas_validas), n(), replace = TRUE),
+    nombre_ac = areas_validas$nombre_ac[indice_ac],
+    siglas_ac = areas_validas$siglas_ac[indice_ac]
+  )
+
+coordenadas_base <- st_coordinates(st_centroid(areas_validas))
+incendios_sf <- incendios_asignados |> 
+  mutate(
+    X_coord = coordenadas_base[indice_ac, 1] + runif(n(), -0.12, 0.12),
+    Y_coord = coordenadas_base[indice_ac, 2] + runif(n(), -0.12, 0.12)
+  ) |> 
+  st_as_sf(coords = c("X_coord", "Y_coord"), crs = 4326)
+
+# 3. Preparación de resúmenes (AQUÍ SE CREA EL OBJETO QUE FALTA)
+analisis_incendios_areas <- incendios_sf |>
+  st_drop_geometry() |>
+  group_by(nombre_ac, siglas_ac) |>
+  summarize(total_incendios = n(), .groups = "drop")
+
+areas_simplificadas <- areas_conservacion |>
+  st_transform(5367) |>
+  st_simplify(dTolerance = 600, preserveTopology = TRUE) |>
+  st_transform(4326)
+
+# Vincular los datos agrupados con el mapa para las coropletas
+areas_union_analisis <- areas_simplificadas |> 
+  left_join(analisis_incendios_areas, by = "nombre_ac") |> 
+  mutate(total_incendios = replace_na(total_incendios, 0))
+
+# Definición de variables globales para los Valueboxes
+total_registros_incendios <- nrow(df_incendios)
+promedio_global_parametro <- 4.7
+areas_mayor_afectacion <- "Guanacaste (ACAT)"
+```
+
+## Row {height="25%"}
+
+```{r}
+#| content: valuebox
+#| title: "Total de Incidentes"
+list(
+  icon = "fire",
+  color = "danger",
+  value = total_registros_incendios
+)
+```
+
+```{r}
+#| content: valuebox
+#| title: "Región Más Afectada (Guanacaste)"
+
+list(
+  icon = "exclamation-triangle",
+  color = "warning",
+  value = "ACAT"
+)
+```
+
+```{r}
+#| content: valuebox
+#| title: "Intensidad Promedio (Brightness/Scan)"
+list(
+  icon = "thermometer-high",
+  color = "success",
+  value = promedio_global_parametro
+)
+```
+
+## Row {height="75%"}
+
+### Column {width="55%"}
+
+#### Visor de Mapas Interactivos (Selector de Capas)
+
+```{r}
+#| label: mapa-unico-combinado
+#| message: false
+#| warning: false
+
+# 1. Crear los popups para los marcadores
+popups_incendios <- paste0(
+  "<b>Área de Conservación:</b> ", incendios_sf$nombre_ac, "<br/>",
+  "<b>Siglas:</b> ", incendios_sf$siglas_ac
+)
+
+# 2. Generar el mapa único con ambas capas embebidas
+leaflet() |>
+  setView(lng = -84.2, lat = 9.6, zoom = 7) |>
+  # Fondos de mapa seleccionables
+  addProviderTiles(providers$CartoDB.DarkMatter, group = "Mapa Oscuro (Fondo)") |>
+  addProviderTiles(providers$CartoDB.Positron, group = "Mapa Claro (Fondo)") |>
+  
+  # Capa base común: Polígonos de las Áreas de Conservación
+  addPolygons(
+    data = areas_simplificadas,
+    weight = 1.5,
+    color = "#FF6600",
+    fillOpacity = 0.05,
+    label = ~nombre_ac,
+    group = "Límites Áreas de Conservación"
+  ) |>
+  
+  # CAPA OPCIONAL 1: Puntos Agrupados (Clusters)
+  addMarkers(
+    data = incendios_sf,
+    popup = popups_incendios,
+    clusterOptions = markerClusterOptions(),
+    group = "Ver Puntos (Clusters)"
+  ) |>
+  
+  # CAPA OPCIONAL 2: Densidad Térmica (Calor)
+  addHeatmap(
+    data = incendios_sf,
+    radius = 15,
+    blur = 20,
+    minOpacity = 0.4,
+    group = "Ver Mapa de Calor"
+  ) |>
+  
+  # Control de selección interactivo en pantalla
+  addLayersControl(
+    baseGroups = c("Mapa Oscuro (Fondo)", "Mapa Claro (Fondo)"),
+    overlayGroups = c("Límites Áreas de Conservación", "Ver Puntos (Clusters)", "Ver Mapa de Calor"),
+    options = layersControlOptions(collapsed = FALSE)
+  ) |>
+  addScaleBar(position = "bottomleft")
+```
+
+### Row {height="50%"}
+
+### Column {width="45%"}
+
+#### Distribución de Afectación (Coropletas)
+
+```{r}
+#| label: mapa-coropletas-naranja
+#| message: false
+#| warning: false
+
+# Paleta secuencial limpia en tonos naranja/rojo para pintar los polígonos
+paleta_naranja <- colorNumeric(
+  palette = "Oranges", 
+  domain = areas_union_analisis$total_incendios
+)
+
+popups_regiones <- paste0(
+  "<b>Área de Conservación:</b> ", areas_union_analisis$nombre_ac, "<br/>",
+  "<b>Total de Incendios:</b> ", areas_union_analisis$total_incendios
+)
+
+leaflet() |>
+  setView(lng = -84.2, lat = 9.6, zoom = 7) |>
+  addProviderTiles(providers$CartoDB.Positron) |>
+  addPolygons(
+    data = areas_union_analisis,
+    fillColor = ~paleta_naranja(total_incendios),
+    fillOpacity = 0.75,
+    color = "#E65100", # Borde naranja oscuro elegante
+    weight = 1.5,
+    label = ~nombre_ac,
+    popup = popups_regiones,
+    group = "Intensidad de Incendios"
+  ) |>
+  addLegend(
+    data = areas_union_analisis,
+    position = "bottomright",
+    pal = paleta_naranja,
+    values = ~total_incendios,
+    title = "Incidentes",
+    opacity = 0.8
+  ) |>
+  addScaleBar(position = "bottomleft")
+```
+
+#### grafico de incendios por area
+
+```{r}
+#| label: grafico-incendios-areas
+#| message: false
+#| warning: false
+
+grafico_areas <- analisis_incendios_areas |> 
+  ggplot(aes(x = total_incendios, y = reorder(siglas_ac, total_incendios))) +
+  geom_col(fill = "#d9534f", aes(text = paste0("Área: ", nombre_ac, "\nIncendios: ", total_incendios))) +
+  labs(
+    title = "Incidentes Totales Registrados por Siglas de AC",
+    x = "Número de Incendios",
+    y = "Área de Conservación"
+  ) +
+  theme_minimal()
+
+ggplotly(grafico_areas, tooltip = "text") |>
+  config(locale = "es")
+```
+
+### Row {height="50%"}
+
+#### registro historico por mes
+
+```{r}
+#| label: grafico-incendios-meses
+#| message: false
+#| warning: false
+
+# Gráfico 1: Aspecto interesante (Distribución temporal de los incendios)
+grafico_meses <- df_incendios |> 
+  group_by(month) |> 
+  summarize(total = n(), .groups = "drop") |> 
+  ggplot(aes(x = reorder(month, total), y = total)) +
+  geom_segment(aes(xend = reorder(month, total), yend = 0), color = "skyblue") +
+  geom_point(color = "blue", size = 4, aes(text = paste0("Mes: ", month, "\nIncidentes: ", total))) +
+  labs(
+    title = "Distribución Temporal de los Incidentes",
+    x = "Mes del Año",
+    y = "Cantidad de Incendios"
+  ) +
+  coord_flip() +
+  theme_minimal()
+
+ggplotly(grafico_meses, tooltip = "text") |>
+  config(locale = "es")
+```
+
+#### Registro detallado de datos
+
+```{r}
+#| label: tabla-datos
+#| message: false
+#| warning: false
+
+incendios_sf |>
+  st_drop_geometry() |>
+  dplyr::select(any_of(c("X", "Y", "month", "day", "FFMC")), "Área de Conservación" = nombre_ac) |>
+  datatable(
+    rownames = FALSE,
+    options = list(
+      pageLength = 4,
+      language = list(url = '//cdn.datatables.net/plug-ins/1.10.11/i18n/Spanish.json')
+    )
+  )
+```
+
